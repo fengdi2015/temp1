@@ -1,0 +1,218 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from matplotlib.colors import ListedColormap
+from scipy.cluster.hierarchy import linkage, leaves_list
+from scipy.spatial.distance import pdist
+
+
+def create_state_cluster_heatmap(cell_dir, genes_per_state=12):
+    scaled_path = cell_dir / "expression_matrix_scaled.txt"
+    assignment_path = cell_dir / "state_assignment.txt"
+
+    if not scaled_path.exists() or not assignment_path.exists():
+        return None
+
+    scaled = pd.read_csv(scaled_path, sep="\t", index_col=0)
+    assignments = pd.read_csv(
+        assignment_path,
+        sep="\t",
+    ).dropna(subset=["State"])
+
+    assignments["ID"] = assignments["ID"].astype(str)
+    assignments["State"] = assignments["State"].astype(str)
+
+    assignments = assignments[
+        assignments["ID"].isin(scaled.columns)
+    ].drop_duplicates("ID")
+
+    if assignments.empty:
+        return None
+
+    data = scaled.loc[:, assignments["ID"]]
+    data = data.replace([np.inf, -np.inf], np.nan).fillna(0)
+
+    state_by_id = assignments.set_index("ID")["State"]
+    states = sorted(state_by_id.unique())
+
+    # Select genes enriched in each recovered state.
+    gene_groups = {}
+    used_genes = set()
+
+    for state in states:
+        own_samples = state_by_id[state_by_id == state].index
+        other_samples = state_by_id[state_by_id != state].index
+
+        if len(other_samples) == 0:
+            continue
+
+        enrichment = (
+            data[own_samples].mean(axis=1)
+            - data[other_samples].mean(axis=1)
+        )
+
+        genes = [
+            gene
+            for gene in enrichment.sort_values(
+                ascending=False
+            ).index
+            if gene not in used_genes
+        ][:genes_per_state]
+
+        gene_groups[state] = genes
+        used_genes.update(genes)
+
+    selected_genes = [
+        gene
+        for state in states
+        for gene in gene_groups.get(state, [])
+    ]
+
+    if not selected_genes:
+        return None
+
+    # Preserve NMF state blocks and cluster samples within each state.
+    ordered_samples = []
+
+    for state in states:
+        sample_ids = list(
+            state_by_id[state_by_id == state].index
+        )
+
+        if len(sample_ids) > 2:
+            block = data.loc[
+                selected_genes,
+                sample_ids,
+            ].T.to_numpy()
+
+            distances = pdist(block, metric="correlation")
+            distances = np.nan_to_num(
+                distances,
+                nan=0,
+                posinf=1,
+                neginf=1,
+            )
+
+            tree = linkage(distances, method="average")
+            order = leaves_list(tree)
+            sample_ids = [sample_ids[i] for i in order]
+
+        ordered_samples.extend(sample_ids)
+
+    plot_data = data.loc[selected_genes, ordered_samples]
+    ordered_states = state_by_id.reindex(ordered_samples)
+
+    fig = plt.figure(figsize=(17, 11))
+    grid = fig.add_gridspec(
+        2,
+        1,
+        height_ratios=[0.35, 9.65],
+        hspace=0.04,
+    )
+
+    # State annotation bar.
+    state_ax = fig.add_subplot(grid[0])
+    state_map = {
+        state: index
+        for index, state in enumerate(states)
+    }
+    state_codes = ordered_states.map(
+        state_map
+    ).to_numpy()[None, :]
+
+    state_ax.imshow(
+        state_codes,
+        aspect="auto",
+        interpolation="nearest",
+        cmap=ListedColormap(
+            plt.cm.tab10.colors[:len(states)]
+        ),
+    )
+    state_ax.set_yticks([0])
+    state_ax.set_yticklabels(["State"])
+    state_ax.set_xticks([])
+
+    # Expression heatmap.
+    ax = fig.add_subplot(grid[1])
+    image = ax.imshow(
+        plot_data.to_numpy(),
+        aspect="auto",
+        interpolation="nearest",
+        cmap="RdBu_r",
+        vmin=-2,
+        vmax=2,
+    )
+
+    ax.set_title(
+        f"{cell_dir.name}: recovered NMF states"
+    )
+    ax.set_xlabel(
+        f"Samples (n={len(ordered_samples)})"
+    )
+    ax.set_ylabel("State-enriched genes")
+    ax.set_xticks([])
+    ax.set_yticks(np.arange(len(selected_genes)))
+    ax.set_yticklabels(selected_genes, fontsize=6)
+
+    # Draw sample-state boundaries.
+    position = 0
+
+    for state in states[:-1]:
+        position += int((ordered_states == state).sum())
+        ax.axvline(
+            position - 0.5,
+            color="black",
+            linewidth=1,
+        )
+
+    # Draw state-specific gene boundaries.
+    position = 0
+
+    for state in states[:-1]:
+        position += len(gene_groups.get(state, []))
+        ax.axhline(
+            position - 0.5,
+            color="black",
+            linewidth=1,
+        )
+
+    fig.colorbar(
+        image,
+        ax=ax,
+        label="Scaled expression",
+        fraction=0.02,
+        pad=0.01,
+    )
+
+    png_path = cell_dir / "state_assignment_heatmap.png"
+    pdf_path = cell_dir / "state_assignment_heatmap.pdf"
+
+    fig.savefig(
+        png_path,
+        dpi=200,
+        bbox_inches="tight",
+    )
+    fig.savefig(
+        pdf_path,
+        bbox_inches="tight",
+    )
+    plt.close(fig)
+
+    return png_path
+
+
+# Generate heatmaps for every recovered cell type.
+generated_heatmaps = []
+
+for cell_dir in sorted(RESULT_DIR.iterdir()):
+    if not cell_dir.is_dir() or cell_dir.name == "Ecotypes":
+        continue
+
+    heatmap = create_state_cluster_heatmap(cell_dir)
+
+    if heatmap is not None:
+        generated_heatmaps.append(heatmap)
+        print(heatmap)
+
+print(f"Generated {len(generated_heatmaps)} heatmaps")
